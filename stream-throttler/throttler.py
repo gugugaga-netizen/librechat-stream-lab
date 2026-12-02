@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-LibreChat 流式输出调速代理 (Stream Throttler)
+LibreChat 流式输出调速代理 (Stream Throttler) — 服务器部署版
 ================================================
 作用：拦在 LibreChat 和上游模型 API 之间，对 SSE 流式输出做"节奏控制"，
 用于研究/测试流式输出机制（首字延迟、整体限速、随机抖动）。
+
+服务器部署版以容器方式运行（compose 服务名 stream-throttler）：
+- 监听 0.0.0.0，供同一 compose 网络内的 LibreChat 容器访问
+- 记录 X-LibreChat-User-ID 请求头（librechat.yaml headers 模板注入），
+  用于区分不同受试者的调用记录
 
 用法：
     python throttler.py
 
 参数（在 config.json 里改）：
-    listen_host / listen_port : 本地监听地址
-    upstream_url              : 上游 OpenAI 兼容 API 地址
+    listen_host / listen_port : 监听地址（容器内用 0.0.0.0）
+    upstream_url              : 上游 OpenAI 兼容 API 地址（不带 /v1 后缀）
     first_token_delay         : 首字延迟（秒），收到第一个 token 后先憋住这么久再放
     chars_per_second          : 输出限速（字/秒），0 表示不限速
     jitter                    : 随机抖动（秒），在每块输出的间隔上叠加 ±jitter 的随机值
@@ -73,6 +78,7 @@ def log(msg):
 # ---------------------------------------------------------------
 CSV_FIELDS = [
     "timestamp",        # 时间戳
+    "user_id",          # LibreChat 用户 ID（来自 X-LibreChat-User-ID 请求头，用于区分受试者）
     "model",            # 模型名
     "streaming",        # 是否流式输出
     "first_token_latency",  # 首字延迟（实测，秒）
@@ -143,25 +149,38 @@ class SSEParser:
             yield line
 
 
-def extract_delta_text(data_line: str) -> str:
-    """从 OpenAI 兼容 SSE 的 data 行里提取增量文本（delta.content）。"""
+def extract_delta_text(data_line: str):
+    """从 OpenAI 兼容 SSE 的 data 行里提取增量文本。
+
+    返回 (kind, text)：kind ∈ {"content", "reasoning", ""}。
+    兼容思维链模型（DeepSeek/Qwen 等）：正文在 delta.content，
+    思考过程在 delta.reasoning_content / delta.reasoning。
+    """
     line = data_line.strip()
     if not line.startswith("data:"):
-        return ""
+        return "", ""
     payload = line[5:].strip()
     if payload in ("", "[DONE]"):
-        return ""
+        return "", ""
     try:
         obj = json.loads(payload)
     except json.JSONDecodeError:
-        return ""
+        return "", ""
     # OpenAI 兼容流式结构：choices[0].delta.content
     choices = obj.get("choices") or []
     if not choices:
-        return ""
+        return "", ""
     delta = choices[0].get("delta") or {}
     content = delta.get("content")
-    return content if isinstance(content, str) else ""
+    if isinstance(content, str) and content:
+        return "content", content
+    # 思维链模型：思考文本在 reasoning_content（或 reasoning）字段
+    reasoning = delta.get("reasoning_content")
+    if not isinstance(reasoning, str):
+        reasoning = delta.get("reasoning")
+    if isinstance(reasoning, str) and reasoning:
+        return "reasoning", reasoning
+    return "", ""
 
 
 def split_chunks(text: str, mode: str):
@@ -215,9 +234,11 @@ class ThrottleHandler(BaseHTTPRequestHandler):
         path = self.path
         upstream = CONFIG["upstream_url"].rstrip("/") + path
 
-        # 记录调用开始时间和模型名
+        # 记录调用开始时间、模型名和用户身份
         t_start = time.time()
         model_name = extract_model_from_body(body) if body else ""
+        # X-LibreChat-User-ID 由 LibreChat 按已登录用户注入（librechat.yaml headers 模板）
+        user_id = self.headers.get("X-LibreChat-User-ID", "")
 
         # 对 chat/completions 请求，注入 stream_options 让上游返回 usage（token 统计）
         if path.endswith("/chat/completions") and body:
@@ -252,6 +273,7 @@ class ThrottleHandler(BaseHTTPRequestHandler):
             if path.endswith("/chat/completions"):
                 record_call({
                     "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "user_id": user_id,
                     "model": model_name,
                     "streaming": "",
                     "first_token_latency": "",
@@ -288,6 +310,7 @@ class ThrottleHandler(BaseHTTPRequestHandler):
                     pass
                 record_call({
                     "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "user_id": user_id,
                     "model": model_name,
                     "streaming": "false",
                     "first_token_latency": "",
@@ -315,7 +338,7 @@ class ThrottleHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
         try:
-            self._stream_throttled(resp, t_start, model_name, body)
+            self._stream_throttled(resp, t_start, model_name, body, user_id)
         except (BrokenPipeError, ConnectionResetError):
             log("客户端断开连接")
         except Exception as e:
@@ -323,7 +346,7 @@ class ThrottleHandler(BaseHTTPRequestHandler):
         finally:
             resp.close()
 
-    def _stream_throttled(self, resp, t_start, model_name, body=b""):
+    def _stream_throttled(self, resp, t_start, model_name, body=b"", user_id=""):
         parser = SSEParser()
         first_token_delay = CONFIG["first_token_delay"]
         chars_per_second = CONFIG["chars_per_second"]
@@ -332,12 +355,12 @@ class ThrottleHandler(BaseHTTPRequestHandler):
 
         # 指标采集
         first_token_at = None     # 上游发出第一个 token 的时间
-        first_emit_at = None      # 我们放行第一个 token 的时间
+        emitted_chars = 0         # 实际流出客户端的字符总数（正文+思维链）
         p_tok = c_tok = t_tok = None
         done = False              # 是否已收到 [DONE] 或 finish_reason
 
         # 逐字节读上游，攒成一个 SSE 事件行再处理
-        pending_text = []  # 待放行的文本
+        pending_text = []  # 待放行的 [(kind, text), ...]
 
         while True:
             chunk = resp.read(64)
@@ -378,7 +401,7 @@ class ThrottleHandler(BaseHTTPRequestHandler):
                         except Exception:
                             pass
 
-                delta_text = extract_delta_text(line)
+                delta_kind, delta_text = extract_delta_text(line)
 
                 # 记录上游第一个 token 到达时间
                 if delta_text and first_token_at is None:
@@ -386,15 +409,19 @@ class ThrottleHandler(BaseHTTPRequestHandler):
 
                 # 携带内容：累积，等待后续统一节流放行
                 if delta_text:
-                    pending_text.append(delta_text)
+                    emitted_chars += len(delta_text)
+                    # 思维链与正文分属不同字段，切换时先 flush，避免混流
+                    if pending_text and pending_text[0][0] != delta_kind:
+                        self._emit_pending(pending_text, chars_per_second,
+                                           jitter, chunk_mode)
+                        pending_text = []
+                    pending_text.append((delta_kind, delta_text))
                 else:
                     # 无内容行（role 等）：先 flush 累积文本，再放行本行
                     if pending_text:
                         self._emit_pending(pending_text, chars_per_second,
                                            jitter, chunk_mode)
                         pending_text = []
-                        if first_emit_at is None:
-                            first_emit_at = time.time()
                     self.wfile.write((line + "\n\n").encode("utf-8"))
                     self.wfile.flush()
 
@@ -405,25 +432,31 @@ class ThrottleHandler(BaseHTTPRequestHandler):
         # flush 剩余累积文本
         if pending_text:
             self._emit_pending(pending_text, chars_per_second, jitter, chunk_mode)
-            if first_emit_at is None:
-                first_emit_at = time.time()
 
         # 发送结束标记
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
 
         # 写入调用指标
+        # 首字延迟 = 用户实际看到第一个字的时刻 - 请求到达时刻
+        # （由 _emit_pending 在首次向客户端写出时记录到 self._first_emit_ts）
         t_end = time.time()
         first_token_latency = ""
-        if first_token_at is not None and first_emit_at is not None:
-            first_token_latency = round(first_emit_at - first_token_at, 3)
+        if getattr(self, "_first_emit_ts", None) is not None:
+            first_token_latency = round(self._first_emit_ts - t_start, 3)
 
         # 兜底：如果流式响应里没抓到 usage，发一个非流式请求查询 token 数
         if p_tok is None and body:
             p_tok, c_tok, t_tok = self._fetch_usage_nonstream(body)
+            # 兜底请求 max_tokens=1 时 completion 恒为 1，不真实；
+            # 用实际流出的字符数估算 completion tokens（中文约 0.6 token/字）
+            if c_tok is not None:
+                c_tok = max(1, round(emitted_chars * 0.6))
+                t_tok = (p_tok if p_tok is not None else 0) + c_tok
 
         record_call({
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "user_id": user_id,
             "model": model_name,
             "streaming": "true",
             "first_token_latency": first_token_latency,
@@ -433,7 +466,7 @@ class ThrottleHandler(BaseHTTPRequestHandler):
             "total_tokens": t_tok if t_tok is not None else "",
             "status": "ok",
         })
-        log(f"调用记录已写入: 模型={model_name} 流式=true 首字延迟={first_token_latency}s "
+        log(f"调用记录已写入: 用户={user_id or '(未知)'} 模型={model_name} 流式=true 首字延迟={first_token_latency}s "
             f"总耗时={round(t_end - t_start, 3)}s tokens=({p_tok}/{c_tok})")
 
     def _fetch_usage_nonstream(self, body: bytes):
@@ -471,11 +504,20 @@ class ThrottleHandler(BaseHTTPRequestHandler):
             log(f"兜底查询 usage 失败: {e}")
             return None, None, None
 
-    def _emit_pending(self, texts, cps, jitter, mode):
-        """把累积的文本，按限速+抖动逐块放行。"""
-        full = "".join(texts)
+    def _emit_pending(self, items, cps, jitter, mode):
+        """把累积的文本 [(kind, text), ...]，按限速+抖动逐块放行。
+
+        kind 决定重组 SSE 时写入的字段：content（正文）/ reasoning_content（思维链）。
+        首次向客户端写出时记录 self._first_emit_ts，用于计算实测首字延迟。
+        """
+        if not items:
+            return
+        kind = items[0][0]
+        full = "".join(t for _, t in items)
         chunks = split_chunks(full, mode)
         first = True
+        # reasoning_content 对应 delta 字段名；content 保持原字段
+        delta_field = "reasoning_content" if kind == "reasoning" else "content"
 
         for c in chunks:
             # 首字延迟：第一个字符/块放行前，额外等待
@@ -485,12 +527,15 @@ class ThrottleHandler(BaseHTTPRequestHandler):
                     time.sleep(delay)
                 first = False
 
-            # 构造一个 SSE data 事件（保留 content 结构）
+            # 构造一个 SSE data 事件（按文本类型保留原字段结构）
             payload = json.dumps({
-                "choices": [{"delta": {"content": c}, "index": 0, "finish_reason": None}]
+                "choices": [{"delta": {delta_field: c}, "index": 0, "finish_reason": None}]
             }, ensure_ascii=False)
             self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
             self.wfile.flush()
+            # 实测首字延迟：记录第一个块真正写到客户端的时刻
+            if getattr(self, "_first_emit_ts", None) is None:
+                self._first_emit_ts = time.time()
 
             # 限速 + 抖动
             if cps > 0:

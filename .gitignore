@@ -7,3 +7,6 @@
 !/stream-throttler/
 !/stream-throttler/throttler.py
 !/stream-throttler/config.json
+!/srt/
+!/srt/部署说明-简明版.md
+!/srt/部署说明-详细版.md
