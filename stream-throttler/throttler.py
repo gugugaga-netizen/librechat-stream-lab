@@ -19,7 +19,7 @@ LibreChat 流式输出调速代理 (Stream Throttler) — 服务器部署版
     upstream_url              : 上游 OpenAI 兼容 API 地址（不带 /v1 后缀）
     first_token_delay         : 首字延迟（秒），收到第一个 token 后先憋住这么久再放
     chars_per_second          : 输出限速（字/秒），0 表示不限速
-    jitter                    : 随机抖动（秒），在每块输出的间隔上叠加 ±jitter 的随机值
+    jitter                    : 相对抖动比例（0.3 = 块间隔在 ±30% 内随机波动，平均速度不变）
     chunk_mode                : "char" 按字符 / "word" 按词块 放行
     stream_timeout            : 上游流读取超时（秒）
 """
@@ -515,7 +515,7 @@ class ThrottleHandler(BaseHTTPRequestHandler):
 
         # 流式：进入节流转发
         log(f"收到流式响应，开始节流（首字延迟 {CONFIG['first_token_delay']}s，"
-            f"限速 {CONFIG['chars_per_second']}字/s，抖动 ±{CONFIG['jitter']}s）")
+            f"限速 {CONFIG['chars_per_second']}字/s，抖动 ±{CONFIG['jitter']*100:.0f}%间隔）")
 
         self.send_response(resp.status)
         self.send_header("Content-Type", "text/event-stream")
@@ -527,11 +527,38 @@ class ThrottleHandler(BaseHTTPRequestHandler):
         try:
             self._stream_throttled(resp, t_start, model_name, body, user_id)
         except (BrokenPipeError, ConnectionResetError):
-            log("客户端断开连接")
+            log("客户端断开连接（外层捕获）")
+            self._record_stream_fallback(user_id, model_name, t_start, body, "aborted")
         except Exception as e:
             log(f"流式转发异常: {e}")
+            self._record_stream_fallback(user_id, model_name, t_start, body, "exception")
         finally:
             resp.close()
+
+    def _record_stream_fallback(self, user_id, model_name, t_start, body, status):
+        """流式转发中途失败但内层未落行时的兜底记录，避免数据整行缺失。"""
+        if getattr(self, "_stream_recorded", False):
+            return
+        self._stream_recorded = True
+        first_token_latency = ""
+        if getattr(self, "_first_emit_ts", None) is not None:
+            first_token_latency = round(self._first_emit_ts - t_start, 3)
+        written = getattr(self, "_written_chars", 0)
+        record_call({
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "user_id": user_id,
+            "model": model_name,
+            "streaming": "true",
+            "first_token_latency": first_token_latency,
+            "total_duration": round(time.time() - t_start, 3),
+            "prompt_tokens": "",
+            "completion_tokens": max(1, round(written * 0.6)) if written else "",
+            "total_tokens": max(1, round(written * 0.6)) if written else "",
+            "status": status,
+            **classify_complexity(
+                extract_last_user_prompt(body), self.headers.get("Authorization")),
+        })
+        log(f"兜底调用记录已写入: 用户={user_id or '(未知)'} 模型={model_name} 状态={status}")
 
     def _stream_throttled(self, resp, t_start, model_name, body=b"", user_id=""):
         parser = SSEParser()
@@ -548,81 +575,87 @@ class ThrottleHandler(BaseHTTPRequestHandler):
 
         # 逐字节读上游，攒成一个 SSE 事件行再处理
         pending_text = []  # 待放行的 [(kind, text), ...]
+        aborted = False    # 受试者是否中途断开（刷新/放弃/关页）
 
-        while True:
-            chunk = resp.read(64)
-            if not chunk:
-                # 上游关闭了连接
-                break
+        try:
+            while True:
+                chunk = resp.read(64)
+                if not chunk:
+                    # 上游关闭了连接
+                    break
 
-            for raw_line in parser.feed(chunk):
-                try:
-                    line = raw_line.decode("utf-8", errors="replace")
-                except Exception:
-                    continue
+                for raw_line in parser.feed(chunk):
+                    try:
+                        line = raw_line.decode("utf-8", errors="replace")
+                    except Exception:
+                        continue
 
-                stripped = line.strip()
-                # 空行：一个 SSE 事件的分隔，直接跳过（事件已经在 data 行处理了）
-                if stripped == "":
-                    continue
+                    stripped = line.strip()
+                    # 空行：一个 SSE 事件的分隔，直接跳过（事件已经在 data 行处理了）
+                    if stripped == "":
+                        continue
 
-                # 检测 [DONE] 结束标记
-                if stripped.startswith("data:"):
-                    payload = stripped[5:].strip()
-                    if payload == "[DONE]":
-                        done = True
-                        break
-                    # 解析 usage（通常在最后一个带 usage 的 data 事件里）
-                    if payload:
-                        try:
-                            obj = json.loads(payload)
-                            pu, cu, tu = extract_usage(obj)
-                            if pu is not None:
-                                p_tok, c_tok, t_tok = pu, cu, tu
-                            # 检测 finish_reason 作为结束信号（部分上游不发 [DONE]）
-                            choices = obj.get("choices") or []
-                            if choices:
-                                fr = choices[0].get("finish_reason")
-                                if fr:
-                                    done = True
-                        except Exception:
-                            pass
+                    # 检测 [DONE] 结束标记
+                    if stripped.startswith("data:"):
+                        payload = stripped[5:].strip()
+                        if payload == "[DONE]":
+                            done = True
+                            break
+                        # 解析 usage（通常在最后一个带 usage 的 data 事件里）
+                        if payload:
+                            try:
+                                obj = json.loads(payload)
+                                pu, cu, tu = extract_usage(obj)
+                                if pu is not None:
+                                    p_tok, c_tok, t_tok = pu, cu, tu
+                                # 检测 finish_reason 作为结束信号（部分上游不发 [DONE]）
+                                choices = obj.get("choices") or []
+                                if choices:
+                                    fr = choices[0].get("finish_reason")
+                                    if fr:
+                                        done = True
+                            except Exception:
+                                pass
 
-                delta_kind, delta_text = extract_delta_text(line)
+                    delta_kind, delta_text = extract_delta_text(line)
 
-                # 记录上游第一个 token 到达时间
-                if delta_text and first_token_at is None:
-                    first_token_at = time.time()
+                    # 记录上游第一个 token 到达时间
+                    if delta_text and first_token_at is None:
+                        first_token_at = time.time()
 
-                # 携带内容：累积，等待后续统一节流放行
-                if delta_text:
-                    emitted_chars += len(delta_text)
-                    # 思维链与正文分属不同字段，切换时先 flush，避免混流
-                    if pending_text and pending_text[0][0] != delta_kind:
-                        self._emit_pending(pending_text, chars_per_second,
-                                           jitter, chunk_mode)
-                        pending_text = []
-                    pending_text.append((delta_kind, delta_text))
-                else:
-                    # 无内容行（role 等）：先 flush 累积文本，再放行本行
-                    if pending_text:
-                        self._emit_pending(pending_text, chars_per_second,
-                                           jitter, chunk_mode)
-                        pending_text = []
-                    self.wfile.write((line + "\n\n").encode("utf-8"))
-                    self.wfile.flush()
+                    # 携带内容：累积，等待后续统一节流放行
+                    if delta_text:
+                        emitted_chars += len(delta_text)
+                        # 思维链与正文分属不同字段，切换时先 flush，避免混流
+                        if pending_text and pending_text[0][0] != delta_kind:
+                            self._emit_pending(pending_text, chars_per_second,
+                                               jitter, chunk_mode)
+                            pending_text = []
+                        pending_text.append((delta_kind, delta_text))
+                    else:
+                        # 无内容行（role 等）：先 flush 累积文本，再放行本行
+                        if pending_text:
+                            self._emit_pending(pending_text, chars_per_second,
+                                               jitter, chunk_mode)
+                            pending_text = []
+                        self.wfile.write((line + "\n\n").encode("utf-8"))
+                        self.wfile.flush()
 
-            # 收到结束信号，退出读取循环
-            if done:
-                break
+                # 收到结束信号，退出读取循环
+                if done:
+                    break
 
-        # flush 剩余累积文本
-        if pending_text:
-            self._emit_pending(pending_text, chars_per_second, jitter, chunk_mode)
+            # flush 剩余累积文本
+            if pending_text:
+                self._emit_pending(pending_text, chars_per_second, jitter, chunk_mode)
 
-        # 发送结束标记
-        self.wfile.write(b"data: [DONE]\n\n")
-        self.wfile.flush()
+            # 发送结束标记
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            # 受试者中途断开：停止读写，按 aborted 落行，保住已采集的指标
+            aborted = True
+            log("客户端断开连接：本条调用按 status=aborted 记录")
 
         # 写入调用指标
         # 首字延迟 = 用户实际看到第一个字的时刻 - 请求到达时刻
@@ -632,15 +665,17 @@ class ThrottleHandler(BaseHTTPRequestHandler):
         if getattr(self, "_first_emit_ts", None) is not None:
             first_token_latency = round(self._first_emit_ts - t_start, 3)
 
-        # 兜底：如果流式响应里没抓到 usage，发一个非流式请求查询 token 数
-        if p_tok is None and body:
+        # 兜底：流里没抓到 usage 时补查 prompt tokens（断开的请求不查，上游流已不可靠）
+        if p_tok is None and body and not aborted:
             p_tok, c_tok, t_tok = self._fetch_usage_nonstream(body)
-            # 兜底请求 max_tokens=1 时 completion 恒为 1，不真实；
-            # 用实际流出的字符数估算 completion tokens（中文约 0.6 token/字）
-            if c_tok is not None:
-                c_tok = max(1, round(emitted_chars * 0.6))
-                t_tok = (p_tok if p_tok is not None else 0) + c_tok
+        # completion tokens 统一按实际写到客户端的字符数估算（中文约 0.6 token/字）；
+        # 兜底请求 max_tokens=1 的 completion 恒为 1，不可信
+        written = getattr(self, "_written_chars", 0) or emitted_chars
+        if written:
+            c_tok = max(1, round(written * 0.6))
+            t_tok = (p_tok if p_tok is not None else 0) + c_tok
 
+        self._stream_recorded = True  # 防止外层兜底重复落行
         record_call({
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
             "user_id": user_id,
@@ -651,13 +686,14 @@ class ThrottleHandler(BaseHTTPRequestHandler):
             "prompt_tokens": p_tok if p_tok is not None else "",
             "completion_tokens": c_tok if c_tok is not None else "",
             "total_tokens": t_tok if t_tok is not None else "",
-            "status": "ok",
+            "status": "aborted" if aborted else "ok",
             # NVIDIA 量表复杂度打分（在回复完成后进行，不影响受试者体验）
             **classify_complexity(
                 extract_last_user_prompt(body), self.headers.get("Authorization")),
         })
-        log(f"调用记录已写入: 用户={user_id or '(未知)'} 模型={model_name} 流式=true 首字延迟={first_token_latency}s "
-            f"总耗时={round(t_end - t_start, 3)}s tokens=({p_tok}/{c_tok})")
+        log(f"调用记录已写入: 用户={user_id or '(未知)'} 模型={model_name} 流式=true "
+            f"状态={'aborted(受试者中途断开)' if aborted else 'ok'} "
+            f"首字延迟={first_token_latency}s 总耗时={round(t_end - t_start, 3)}s tokens=({p_tok}/{c_tok})")
 
     def _fetch_usage_nonstream(self, body: bytes):
         """流式响应没返回 usage 时，补发一个非流式请求（max_tokens=1）查询 token 数。
@@ -726,14 +762,19 @@ class ThrottleHandler(BaseHTTPRequestHandler):
             # 实测首字延迟：记录第一个块真正写到客户端的时刻
             if getattr(self, "_first_emit_ts", None) is None:
                 self._first_emit_ts = time.time()
+            # 累计实际写到客户端的字符数（aborted 行的 token 估算用）
+            self._written_chars = getattr(self, "_written_chars", 0) + len(c)
 
             # 限速 + 抖动
+            # jitter 为相对抖动比例：块间隔在 ±jitter×基础间隔 内波动，
+            # 平均速度仍精确等于 cps。（旧实现把 ±jitter 秒绝对值叠加在间隔上，
+            # cps 较高时基础间隔远小于 jitter，实际速度被拖慢数倍，已修正）
             if cps > 0:
                 per_char = 1.0 / cps
                 # 按块长度计算该块应占用的时间
                 base = per_char * max(1, len(c))
                 if jitter > 0:
-                    base += random.uniform(-jitter, jitter)
+                    base *= 1.0 + random.uniform(-jitter, jitter)
                 base = max(0.0, base)
                 if base > 0:
                     time.sleep(base)
@@ -750,7 +791,7 @@ def main():
     server = ThreadingHTTPServer((host, port), ThrottleHandler)
     log(f"流控代理已启动: http://{host}:{port}")
     log(f"上游: {cfg['upstream_url']}")
-    log(f"参数: 首字延迟={cfg['first_token_delay']}s | 限速={cfg['chars_per_second']}字/s | 抖动=±{cfg['jitter']}s")
+    log(f"参数: 首字延迟={cfg['first_token_delay']}s | 限速={cfg['chars_per_second']}字/s | 抖动=±{cfg['jitter']*100:.0f}%间隔")
     log("按 Ctrl+C 退出")
 
     try:
