@@ -1,0 +1,9 @@
+# Only explicitly listed public project files are eligible for staging.
+*
+!/.gitignore
+!/README.md
+!/docker-compose.override.yml.example
+!/librechat.yaml.example
+!/stream-throttler/
+!/stream-throttler/throttler.py
+!/stream-throttler/config.json

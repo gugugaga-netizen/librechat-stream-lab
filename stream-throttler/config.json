@@ -1,0 +1,10 @@
+{
+  "listen_host": "127.0.0.1",
+  "listen_port": 8001,
+  "upstream_url": "https://llmapi.paratera.com",
+  "first_token_delay": 2.0,
+  "chars_per_second": 15,
+  "jitter": 0.3,
+  "chunk_mode": "char",
+  "stream_timeout": 300
+}

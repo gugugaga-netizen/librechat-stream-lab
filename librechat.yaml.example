@@ -1,0 +1,14 @@
+version: 1.3.19
+cache: true
+
+endpoints:
+  custom:
+    - name: 'Paratera'
+      apiKey: 'user_provided'
+      baseURL: 'http://host.docker.internal:8001/v1'
+      models:
+        default:
+          - 'Kimi-K3.1-Pro'
+        fetch: true
+      titleConvo: false
+      modelDisplayLabel: 'Paratera'
