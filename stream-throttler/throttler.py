@@ -103,11 +103,25 @@ CSV_FIELDS = [
     "domain_knowledge",     # 领域知识 0-1
     "contextual_knowledge", # 情境知识 0-1
     "few_shots",            # 提示词内示例数量 0-n
+    # ---- NVIDIA 原模型（翻译成英文后经 DeBERTa 分类器）量表字段 ----
+    "nemo_task_type",            # 原模型任务类型
+    "nemo_complexity_overall",   # 原模型总体复杂度
+    "nemo_creativity",           # 原模型创造力 0-1
+    "nemo_reasoning",            # 原模型推理 0-1
+    "nemo_constraints",          # 原模型约束 0-1
+    "nemo_domain_knowledge",     # 原模型领域知识 0-1
+    "nemo_contextual_knowledge", # 原模型情境知识 0-1
+    "nemo_few_shots",            # 原模型示例数量 0-5
 ]
 
 COMPLEXITY_FIELDS = [
     "task_type", "complexity_overall", "creativity", "reasoning",
     "constraints", "domain_knowledge", "contextual_knowledge", "few_shots",
+]
+
+NEMO_FIELDS = [
+    "nemo_task_type", "nemo_complexity_overall", "nemo_creativity", "nemo_reasoning",
+    "nemo_constraints", "nemo_domain_knowledge", "nemo_contextual_knowledge", "nemo_few_shots",
 ]
 
 
@@ -316,6 +330,117 @@ def classify_complexity(prompt_text: str, auth_header: str):
 
 
 # ---------------------------------------------------------------
+# 复杂度评定第 2 轨：NVIDIA 原模型（nvidia/prompt-task-and-complexity-classifier）
+# 原模型只接受英文、纯文本：先把评定文本用 LLM 翻译成英文，
+# 再调用 complexity-nemo 容器里的原模型推理服务。
+# ---------------------------------------------------------------
+TRANSLATE_PROMPT = ("Translate the following user prompt into English, preserving its full "
+                    "meaning, tone and any embedded constraints. If it is already entirely in "
+                    "English, return it unchanged. Output ONLY the translated text, with no "
+                    "explanations, quotes or extra formatting.\n\n---\n\n")
+
+
+def translate_to_english(text: str, auth_header: str) -> str:
+    """把评定文本译成英文（供 NVIDIA 原模型使用）。失败返回空串。"""
+    cfg = (CONFIG.get("complexity") or {}).get("nemo") or {}
+    try:
+        body = json.dumps({
+            "model": cfg.get("translate_model", "DeepSeek-V4.1-Flash"),
+            "messages": [{"role": "user", "content": TRANSLATE_PROMPT + text}],
+            "stream": False,
+            "temperature": 0,
+            "max_tokens": int(cfg.get("translate_max_tokens", 3000)),
+        }).encode("utf-8")
+        upstream = CONFIG["upstream_url"].rstrip("/") + "/chat/completions"
+        headers = {"Content-Type": "application/json", "Accept": "*/*"}
+        if auth_header:
+            headers["Authorization"] = auth_header
+        req = urllib.request.Request(upstream, data=body, headers=headers, method="POST")
+        resp = urllib.request.urlopen(req, timeout=int(cfg.get("translate_timeout", 60)), context=SSL_CTX)
+        obj = json.loads(resp.read().decode("utf-8"))
+        msg = (obj.get("choices") or [{}])[0].get("message") or {}
+        out = (msg.get("content") or msg.get("reasoning_content") or "").strip()
+        # 去掉模型可能自作主张加的引号包裹
+        if len(out) >= 2 and out[0] == out[-1] and out[0] in "\"'":
+            out = out[1:-1].strip()
+        return out
+    except Exception as e:
+        log(f"复杂度评定翻译失败: {e}")
+        return ""
+
+
+def classify_nemo(prompt_text: str, auth_header: str) -> dict:
+    """调用 NVIDIA 原模型（经 complexity-nemo 容器）给提问打分。
+
+    流程：截断 → LLM 翻译成英文 → POST /classify。
+    返回 dict（NEMO_FIELDS 全部字段），失败/未启用返回 {}。
+    """
+    cfg = (CONFIG.get("complexity") or {}).get("nemo") or {}
+    if not cfg.get("enabled") or not prompt_text.strip():
+        return {}
+    try:
+        source = prompt_text[: int(cfg.get("max_source_chars", 6000))]
+        english = translate_to_english(source, auth_header)
+        if not english.strip():
+            log("NEMO 原模型打分跳过: 翻译结果为空")
+            return {}
+        req = urllib.request.Request(
+            (cfg.get("url", "http://complexity-nemo:8002")).rstrip("/") + "/classify",
+            data=json.dumps({"text": english}).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST")
+        resp = urllib.request.urlopen(req, timeout=int(cfg.get("timeout", 90)))
+        obj = json.loads(resp.read().decode("utf-8"))
+        out = {
+            "nemo_task_type": obj.get("task_type", ""),
+            "nemo_complexity_overall": obj.get("complexity_overall", ""),
+            "nemo_creativity": obj.get("creativity", ""),
+            "nemo_reasoning": obj.get("reasoning", ""),
+            "nemo_constraints": obj.get("constraints", ""),
+            "nemo_domain_knowledge": obj.get("domain_knowledge", ""),
+            "nemo_contextual_knowledge": obj.get("contextual_knowledge", ""),
+            "nemo_few_shots": obj.get("few_shots", ""),
+        }
+        log(f"NEMO 原模型打分完成: 任务={out['nemo_task_type']} 总分={out['nemo_complexity_overall']} "
+            f"(创造力{out['nemo_creativity']} 推理{out['nemo_reasoning']} 约束{out['nemo_constraints']} "
+            f"领域{out['nemo_domain_knowledge']} 情境{out['nemo_contextual_knowledge']} "
+            f"示例{out['nemo_few_shots']})")
+        return out
+    except Exception as e:
+        log(f"NEMO 原模型打分异常: {e}")
+        return {}
+
+
+def gather_complexity(body: bytes, auth_header: str) -> dict:
+    """双轨复杂度评定：LLM 量表打分 + NVIDIA 原模型（翻译后）打分。
+
+    评定对象 = 最后一条用户消息的全部文本（打字内容 + 请求体内联的文档文字；
+    图片附件在请求里只有 URL，原模型无法评定）。
+    两轨并行执行以缩短总耗时；任一轨失败留空，不影响另一轨与基础指标。
+    """
+    text = extract_last_user_prompt(body)
+    llm_res, nemo_res = {}, {}
+    if not text.strip():
+        return {}
+
+    def _run_llm():
+        llm_res.update(classify_complexity(text, auth_header))
+
+    def _run_nemo():
+        nemo_res.update(classify_nemo(text, auth_header))
+
+    t1 = threading.Thread(target=_run_llm)
+    t2 = threading.Thread(target=_run_nemo)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    result = {}
+    result.update(llm_res)
+    result.update(nemo_res)
+    return result
+
+
+# ---------------------------------------------------------------
 # SSE 解析：从字节流里切出完整的事件行
 # ---------------------------------------------------------------
 class SSEParser:
@@ -453,8 +578,8 @@ class ThrottleHandler(BaseHTTPRequestHandler):
             log(f"上游返回错误 {e.code}: {err_body[:200]}")
             # 记录失败的调用（含复杂度打分）
             if path.endswith("/chat/completions"):
-                cx = classify_complexity(
-                    extract_last_user_prompt(body), self.headers.get("Authorization"))
+                cx = gather_complexity(
+                    body, self.headers.get("Authorization"))
                 record_call({
                     "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "user_id": user_id,
@@ -504,8 +629,8 @@ class ThrottleHandler(BaseHTTPRequestHandler):
                     "completion_tokens": c_tok,
                     "total_tokens": t_tok,
                     "status": "ok",
-                    **classify_complexity(
-                        extract_last_user_prompt(body), self.headers.get("Authorization")),
+                    **gather_complexity(
+                        body, self.headers.get("Authorization")),
                 })
             self._send_headers_common(resp.status)
             self.send_header("Content-Length", str(len(data)))
@@ -555,8 +680,8 @@ class ThrottleHandler(BaseHTTPRequestHandler):
             "completion_tokens": max(1, round(written * 0.6)) if written else "",
             "total_tokens": max(1, round(written * 0.6)) if written else "",
             "status": status,
-            **classify_complexity(
-                extract_last_user_prompt(body), self.headers.get("Authorization")),
+            **gather_complexity(
+                body, self.headers.get("Authorization")),
         })
         log(f"兜底调用记录已写入: 用户={user_id or '(未知)'} 模型={model_name} 状态={status}")
 
@@ -688,8 +813,8 @@ class ThrottleHandler(BaseHTTPRequestHandler):
             "total_tokens": t_tok if t_tok is not None else "",
             "status": "aborted" if aborted else "ok",
             # NVIDIA 量表复杂度打分（在回复完成后进行，不影响受试者体验）
-            **classify_complexity(
-                extract_last_user_prompt(body), self.headers.get("Authorization")),
+            **gather_complexity(
+                body, self.headers.get("Authorization")),
         })
         log(f"调用记录已写入: 用户={user_id or '(未知)'} 模型={model_name} 流式=true "
             f"状态={'aborted(受试者中途断开)' if aborted else 'ok'} "

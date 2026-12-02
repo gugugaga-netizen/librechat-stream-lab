@@ -10,8 +10,8 @@ services:
       - HTTPS_PROXY=
       - http_proxy=
       - https_proxy=
-      - NO_PROXY=localhost,127.0.0.1,::1,mongodb,chat-mongodb,meilisearch,chat-meilisearch,rag_api,vectordb,stream-throttler
-      - no_proxy=localhost,127.0.0.1,::1,mongodb,chat-mongodb,meilisearch,chat-meilisearch,rag_api,vectordb,stream-throttler
+      - NO_PROXY=localhost,127.0.0.1,::1,mongodb,chat-mongodb,meilisearch,chat-meilisearch,rag_api,vectordb,stream-throttler,complexity-nemo
+      - no_proxy=localhost,127.0.0.1,::1,mongodb,chat-mongodb,meilisearch,chat-meilisearch,rag_api,vectordb,stream-throttler,complexity-nemo
     volumes:
       - type: bind
         source: ./librechat.yaml
@@ -30,3 +30,18 @@ services:
     command: ["python", "-u", "throttler.py"]
     volumes:
       - ./stream-throttler:/work
+
+  # NVIDIA prompt-task-and-complexity-classifier 原模型推理服务（CPU，无需显卡）
+  # 首次启动自动从 hf-mirror 下载模型约 1.5GB 到 ./complexity-nemo/hf-cache
+  complexity-nemo:
+    build: ./complexity-nemo
+    init: true
+    restart: unless-stopped
+    environment:
+      - PROXY=
+      - HTTP_PROXY=
+      - HTTPS_PROXY=
+      - http_proxy=
+      - https_proxy=
+    volumes:
+      - ./complexity-nemo/hf-cache:/work/hf-cache
