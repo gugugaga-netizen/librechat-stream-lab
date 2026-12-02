@@ -50,6 +50,13 @@ DEFAULT_CONFIG = {
     "jitter": 0.3,
     "chunk_mode": "char",
     "stream_timeout": 300,
+    # NVIDIA NemoCurator Prompt Task & Complexity Classifier 量表（LLM 打分实现）
+    "complexity": {
+        "enabled": True,        # 每条 chat 请求自动计算复杂度并写入 CSV
+        "model": "DeepSeek-V4.1-Flash",  # 用来执行量表打分的模型
+        "timeout": 60,          # 打分请求超时（秒）
+        "max_prompt_chars": 6000,  # 参与打分的用户提问最大长度（超出截断）
+    },
 }
 
 
@@ -87,15 +94,44 @@ CSV_FIELDS = [
     "completion_tokens",# 输出 token 数
     "total_tokens",     # 总 token 数
     "status",           # 结果状态
+    # ---- NVIDIA prompt-task-and-complexity-classifier 量表字段 ----
+    "task_type",            # 任务类型（11 类之一）
+    "complexity_overall",   # 总体复杂度（加权分，公式见 classify_complexity）
+    "creativity",           # 创造力 0-1
+    "reasoning",            # 推理 0-1
+    "constraints",          # 约束 0-1
+    "domain_knowledge",     # 领域知识 0-1
+    "contextual_knowledge", # 情境知识 0-1
+    "few_shots",            # 提示词内示例数量 0-n
+]
+
+COMPLEXITY_FIELDS = [
+    "task_type", "complexity_overall", "creativity", "reasoning",
+    "constraints", "domain_knowledge", "contextual_knowledge", "few_shots",
 ]
 
 
 def _ensure_csv_header():
-    """如果 CSV 文件不存在或为空，写入表头。"""
+    """确保 CSV 存在且表头与当前字段一致；旧表头自动升级（旧行补空列）。"""
     if not os.path.exists(LOG_CSV_PATH) or os.path.getsize(LOG_CSV_PATH) == 0:
         with open(LOG_CSV_PATH, "w", newline="", encoding="utf-8-sig") as f:
             writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
             writer.writeheader()
+        return
+    with open(LOG_CSV_PATH, "r", newline="", encoding="utf-8-sig") as f:
+        lines = [ln.rstrip("\r\n") for ln in f.readlines()]
+    if not lines or lines[0] == ",".join(CSV_FIELDS):
+        return
+    # 表头不匹配（旧版本）：保留旧数据，行尾补空列对齐新字段数
+    old_cols = len(lines[0].split(",")) if lines[0] else 0
+    pad = max(0, len(CSV_FIELDS) - old_cols)
+    with open(LOG_CSV_PATH, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        writer.writeheader()
+        for ln in lines[1:]:
+            if ln.strip():
+                f.write(ln + "," * pad + "\r\n")
+    log(f"CSV 表头已升级: {old_cols} 列 -> {len(CSV_FIELDS)} 列（旧行保留并补空列）")
 
 
 def record_call(metrics: dict):
@@ -131,6 +167,152 @@ def extract_model_from_body(body: bytes) -> str:
         return obj.get("model", "")
     except Exception:
         return ""
+
+
+def extract_last_user_prompt(body: bytes) -> str:
+    """从 chat/completions 请求体里提取最后一条用户消息文本（作为量表评分对象）。"""
+    try:
+        obj = json.loads(body.decode("utf-8"))
+        messages = obj.get("messages") or []
+        for msg in reversed(messages):
+            if msg.get("role") == "user":
+                content = msg.get("content")
+                if isinstance(content, str):
+                    return content
+                if isinstance(content, list):  # 多模态结构
+                    parts = [p.get("text", "") for p in content
+                             if isinstance(p, dict) and isinstance(p.get("text"), str)]
+                    return "\n".join(parts)
+                return ""
+        return ""
+    except Exception:
+        return ""
+
+
+# ---------------------------------------------------------------
+# NVIDIA NemoCurator Prompt Task & Complexity Classifier 量表
+# （原版为英文 DeBERTa 模型；此处以 LLM 按同一量表打分，支持中文）
+# 任务类型 11 类；复杂度 6 维；总复杂度 = 0.35*创造力 + 0.25*推理
+#   + 0.15*约束 + 0.15*领域知识 + 0.05*情境知识 + 0.05*示例数
+# ---------------------------------------------------------------
+CLASSIFIER_PROMPT = """你是 NVIDIA NeMo Curator "Prompt Task and Complexity Classifier" 评价量表的评分器。请严格按照以下量表对给定的用户提示词（prompt）评分。
+
+【任务类型】从以下 11 类中选 1 个（使用英文原名）：
+- Open QA：答案基于一般知识/常识的开放式问题
+- Closed QA：答案基于提示词内提供的文本或数据的问题
+- Summarization：总结归纳
+- Text Generation：文本创作/生成
+- Code Generation：代码生成
+- Chatbot：日常寒暄、闲聊、简单对话
+- Classification：分类、判断、识别
+- Rewrite：改写、润色、翻译、格式转换
+- Brainstorming：头脑风暴、列举多种想法
+- Extraction：从文本中抽取结构化信息
+- Other：以上都不符合
+
+【复杂度维度】每个维度 0-1 分（可有小数），按定义独立打分：
+- creativity：回答该提示词所需的创造力水平（0=几乎不需创造，1=高度原创创作）
+- reasoning：回答所需的逻辑推理与认知努力（0=直接检索式回答，1=多步严密推理）
+- contextual_knowledge：需要提示词之外的背景信息程度（0=自含，1=需大量外部背景）
+- domain_knowledge：需要特定领域专业知识的程度（0=常识即可，1=深度专业）
+- constraints：提示词明确给出的约束/条件数量（0=无约束，1=约束繁多且严格）
+- number_of_few_shots：提示词中给出的示例个数（非负整数，无示例为 0）
+
+【打分要求】
+- 客观、保守、可复现：同一提示词多次评分结果应一致。
+- 只依据提示词本身，不臆测未知信息。
+- 评分对象可能为中文或其他语言，量表语义不受语言影响。
+
+【输出】只输出一个 JSON 对象，不要任何其他文字：
+{"task_type":"<上述11类之一>","creativity":0.000,"reasoning":0.000,"constraints":0.000,"domain_knowledge":0.000,"contextual_knowledge":0.000,"number_of_few_shots":0}"""
+
+
+TASK_TYPES = {
+    "Open QA", "Closed QA", "Summarization", "Text Generation",
+    "Code Generation", "Chatbot", "Classification", "Rewrite",
+    "Brainstorming", "Extraction", "Other",
+}
+
+
+def classify_complexity(prompt_text: str, auth_header: str):
+    """用 LLM 按 NVIDIA prompt-task-and-complexity 量表给提问打分。
+
+    返回 dict（含 COMPLEXITY_FIELDS 全部字段），失败返回 {}。
+    总体复杂度按 NVIDIA 官方权重公式计算。
+    """
+    cfg = CONFIG.get("complexity") or {}
+    if not cfg.get("enabled") or not prompt_text.strip():
+        return {}
+    try:
+        max_chars = int(cfg.get("max_prompt_chars", 6000))
+        prompt = prompt_text[:max_chars]
+        body = json.dumps({
+            "model": cfg.get("model", "DeepSeek-V4.1-Flash"),
+            "messages": [
+                {"role": "system", "content": CLASSIFIER_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            "stream": False,
+            "temperature": 0,
+            # 思维链模型会先消耗大量 token 思考，预算不足时正文为空
+            "max_tokens": int(cfg.get("max_tokens", 1500)),
+        }).encode("utf-8")
+        upstream = CONFIG["upstream_url"].rstrip("/") + "/chat/completions"
+        headers = {"Content-Type": "application/json", "Accept": "*/*"}
+        if auth_header:
+            headers["Authorization"] = auth_header
+        req = urllib.request.Request(upstream, data=body, headers=headers, method="POST")
+        resp = urllib.request.urlopen(req, timeout=int(cfg.get("timeout", 60)), context=SSL_CTX)
+        obj = json.loads(resp.read().decode("utf-8"))
+        msg = (obj.get("choices") or [{}])[0].get("message") or {}
+        # 优先正文；思维链模型的正文可能为空（预算耗尽），回退取思考内容
+        text = msg.get("content") or msg.get("reasoning_content") or ""
+        # 容错解析：截取第一个 {...} JSON 对象
+        m = re.search(r"\{.*\}", text, re.S)
+        if not m:
+            log(f"复杂度打分失败: 响应中无 JSON ({text[:80]!r})")
+            return {}
+        data = json.loads(m.group(0))
+
+        def _score(key):
+            try:
+                v = float(data.get(key, 0))
+                return round(min(max(v, 0.0), 1.0), 3)
+            except (TypeError, ValueError):
+                return 0.0
+
+        creativity = _score("creativity")
+        reasoning = _score("reasoning")
+        constraints = _score("constraints")
+        domain_k = _score("domain_knowledge")
+        contextual_k = _score("contextual_knowledge")
+        try:
+            few_shots = max(0, int(float(data.get("number_of_few_shots", 0))))
+        except (TypeError, ValueError):
+            few_shots = 0
+        task_type = data.get("task_type")
+        if task_type not in TASK_TYPES:
+            task_type = "Other"
+        # NVIDIA 官方加权公式
+        overall = round(
+            0.35 * creativity + 0.25 * reasoning + 0.15 * constraints
+            + 0.15 * domain_k + 0.05 * contextual_k + 0.05 * few_shots, 3)
+        log(f"复杂度打分完成: 任务={task_type} 总分={overall} "
+            f"(创造力{creativity} 推理{reasoning} 约束{constraints} "
+            f"领域{domain_k} 情境{contextual_k} 示例{few_shots})")
+        return {
+            "task_type": task_type,
+            "complexity_overall": overall,
+            "creativity": creativity,
+            "reasoning": reasoning,
+            "constraints": constraints,
+            "domain_knowledge": domain_k,
+            "contextual_knowledge": contextual_k,
+            "few_shots": few_shots,
+        }
+    except Exception as e:
+        log(f"复杂度打分异常: {e}")
+        return {}
 
 
 # ---------------------------------------------------------------
@@ -269,8 +451,10 @@ class ThrottleHandler(BaseHTTPRequestHandler):
         except urllib.error.HTTPError as e:
             err_body = e.read()
             log(f"上游返回错误 {e.code}: {err_body[:200]}")
-            # 记录失败的调用
+            # 记录失败的调用（含复杂度打分）
             if path.endswith("/chat/completions"):
+                cx = classify_complexity(
+                    extract_last_user_prompt(body), self.headers.get("Authorization"))
                 record_call({
                     "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "user_id": user_id,
@@ -282,6 +466,7 @@ class ThrottleHandler(BaseHTTPRequestHandler):
                     "completion_tokens": "",
                     "total_tokens": "",
                     "status": f"error_{e.code}",
+                    **cx,
                 })
             self._send_headers_common(e.code)
             self.send_header("Content-Length", str(len(err_body)))
@@ -319,6 +504,8 @@ class ThrottleHandler(BaseHTTPRequestHandler):
                     "completion_tokens": c_tok,
                     "total_tokens": t_tok,
                     "status": "ok",
+                    **classify_complexity(
+                        extract_last_user_prompt(body), self.headers.get("Authorization")),
                 })
             self._send_headers_common(resp.status)
             self.send_header("Content-Length", str(len(data)))
@@ -465,6 +652,9 @@ class ThrottleHandler(BaseHTTPRequestHandler):
             "completion_tokens": c_tok if c_tok is not None else "",
             "total_tokens": t_tok if t_tok is not None else "",
             "status": "ok",
+            # NVIDIA 量表复杂度打分（在回复完成后进行，不影响受试者体验）
+            **classify_complexity(
+                extract_last_user_prompt(body), self.headers.get("Authorization")),
         })
         log(f"调用记录已写入: 用户={user_id or '(未知)'} 模型={model_name} 流式=true 首字延迟={first_token_latency}s "
             f"总耗时={round(t_end - t_start, 3)}s tokens=({p_tok}/{c_tok})")

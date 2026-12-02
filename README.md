@@ -20,7 +20,7 @@
 | 文件 | 说明 |
 | --- | --- |
 | `stream-throttler/throttler.py` | 流控代理（纯标准库）。解析并节流 `delta.content` 与思维链模型的 `delta.reasoning_content`，按请求头 `X-LibreChat-User-ID` 归因，写 `call_log.csv` |
-| `stream-throttler/config.json` | 节流参数：首字延迟、限速、抖动等 |
+| `stream-throttler/config.json` | 节流参数：首字延迟、限速、抖动等；含 NVIDIA prompt-task-and-complexity 量表打分开关与模型配置 |
 | `librechat.yaml.example` | LibreChat 自定义端点模板。含 `{{LIBRECHAT_USER_ID}}` 请求头注入与模型列表 |
 | `docker-compose.override.yml.example` | Compose 覆盖模板：注册 stream-throttler 容器、端口仅绑本机、清空代理环境变量 |
 
